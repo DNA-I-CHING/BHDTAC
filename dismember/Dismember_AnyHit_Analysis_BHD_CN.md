@@ -435,17 +435,3 @@ NoDismemberKey=NoDismember
 - 默认只对 AI（`org0`/`org1`）；玩家需要 `PlayerAnyHit=1`。
 
 ---
-
-## 10. 文件清单
-
-| 文件 | 说明 |
-|---|---|
-| `BHD_Dismember.asi` | 运行时补丁插件 |
-| `BHD_Dismember.ini` | 配置 |
-| `BHD_Dismember.cpp` | 插件源码 |
-| `build.bat` | MSVC x86 构建脚本 |
-| `patch_bhd_dismember_anyhit.py` | 磁盘 exe 补丁脚本（与 ASI 等价的静态方案） |
-| `使用说明.txt` | 面向普通用户的安装/配置说明 |
-| `Dismember_AnyHit_Analysis_BHD_CN.md` / `_EN.md` | 本报告双语版 |
-
-本报告所在目录同时附带完整源码：`BHD_Dismember.cpp`、`BHD_Dismember.ini`、`build.bat`、`patch_bhd_dismember_anyhit.py`。

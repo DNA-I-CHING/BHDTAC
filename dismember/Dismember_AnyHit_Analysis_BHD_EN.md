@@ -433,17 +433,3 @@ Function-level simulation of `FUN_0040DB20` (one NULL-model entry in the list, n
 - Defaults to AI only (`org0`/`org1`); set `PlayerAnyHit=1` to include the player.
 
 ---
-
-## 10. File List
-
-| File | Purpose |
-|---|---|
-| `BHD_Dismember.asi` | Runtime patch plugin |
-| `BHD_Dismember.ini` | Configuration |
-| `BHD_Dismember.cpp` | Plugin source |
-| `build.bat` | MSVC x86 build script |
-| `patch_bhd_dismember_anyhit.py` | On-disk exe patch (static equivalent of the ASI) |
-| `使用说明.txt` | End-user installation/configuration guide |
-| `Dismember_AnyHit_Analysis_BHD_CN.md` / `_EN.md` | Bilingual report |
-
-The directory containing this report also ships the complete source: `BHD_Dismember.cpp`, `BHD_Dismember.ini`, `build.bat` and `patch_bhd_dismember_anyhit.py`.
