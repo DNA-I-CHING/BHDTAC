@@ -52,6 +52,11 @@ constexpr uint32_t RVA_FIX2_CALL = 0x3C930;
 constexpr uint32_t RVA_FIX2_CONT = 0x2FC5;
 constexpr uint32_t RVA_FIX2_SKIP = 0x3005;
 
+// Render-list predicate FUN_00409B90: dereferences entity->model without a
+// NULL check. Extra debris entities make a NULL model reachable in that list.
+constexpr uint32_t RVA_PRED_HOOK = 0x9B9C;
+constexpr uint32_t RVA_PRED_CAVE = 0x1E4A80;
+
 // "NoDismember" keyword in the items.def parser (0x63AD74).
 constexpr uint32_t RVA_NODIS_KEY = 0x23AD74;
 constexpr size_t NODIS_KEY_CAP = 12;  // "NoDismember" + NUL
@@ -65,6 +70,7 @@ const uint8_t DEADJ[6] = {0x0F, 0x85, 0xD6, 0x00, 0x00, 0x00};
 const uint8_t MASK[6] = {0x8B, 0x86, 0x04, 0x01, 0x00, 0x00};
 const uint8_t FIX1_ORIG[5] = {0x83, 0xB8, 0x3C, 0x01, 0x00};
 const uint8_t FIX2_ORIG[5] = {0xE8, 0x6B, 0x99, 0x03, 0x00};
+const uint8_t PRED_ORIG[7] = {0x83, 0xB8, 0x3C, 0x01, 0x00, 0x00, 0x7E};
 
 enum { PATCH_ERROR = -1, PATCH_ALREADY = 0, PATCH_APPLIED = 1 };
 
@@ -141,6 +147,21 @@ void BuildFix2Cave(uint8_t* p, uint32_t cave, uint32_t call, uint32_t cont, uint
     PutRel32(p + 18, skip, cave + 22);
 }
 
+// NULL-safe replacement for the model comparison in FUN_00409B90. 22 bytes.
+void BuildPredicateCave(uint8_t* p) {
+    static const uint8_t code[] = {
+        0x85, 0xC0,                          // test eax,eax
+        0x74, 0x0C,                          // jz  .not_special
+        0x83, 0xB8, 0x3C, 0x01, 0x00, 0x00, 0x7E,  // cmp dword [eax+0x13C],0x7E
+        0x75, 0x03,                          // jne .not_special
+        0x33, 0xC0,                          // xor eax,eax
+        0xC3,                                // ret
+        0xB8, 0x01, 0x00, 0x00, 0x00,        // mov eax,1
+        0xC3                                 // ret
+    };
+    std::memcpy(p, code, sizeof(code));
+}
+
 int WriteNops(uint8_t* img, uint32_t rva, const uint8_t* expect, size_t len, const char* name) {
     uint8_t* p = img + rva;
     bool nops = true;
@@ -167,7 +188,7 @@ int InstallHook(uint8_t* img, uint32_t hook_rva, const uint8_t* expect, size_t h
     uint32_t hook_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hook_ptr));
     uint32_t cave_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cave_ptr));
 
-    uint8_t hook[6];
+    uint8_t hook[8];
     std::memset(hook, 0x90, sizeof(hook));
     hook[0] = 0xE9;
     PutRel32(hook + 1, cave_addr, hook_addr + 5);
@@ -228,7 +249,7 @@ int RenameNoDismember(uint8_t* img, const char* key) {
     return PATCH_APPLIED;
 }
 
-int ApplyToImage(uint8_t* img, bool ai, bool player) {    if (img == nullptr) return PATCH_ERROR;
+int ApplyToImage(uint8_t* img, bool ai, bool player, bool alive) {    if (img == nullptr) return PATCH_ERROR;
     if (!Eq(img + RVA_AI_ENTRY, SIG_AI, sizeof(SIG_AI)) ||
         !Eq(img + RVA_PL_ENTRY, SIG_PL, sizeof(SIG_PL))) {
         Log("handler signatures not found, unsupported executable");
@@ -237,7 +258,7 @@ int ApplyToImage(uint8_t* img, bool ai, bool player) {    if (img == nullptr) re
 
     const uint32_t base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(img));
     const uint32_t lo_rva = RVA_AI_GATE1;
-    const uint32_t hi_rva = RVA_PL_CAVE + 0x23;
+    const uint32_t hi_rva = RVA_PRED_CAVE + 0x16;
 
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -267,17 +288,29 @@ int ApplyToImage(uint8_t* img, bool ai, bool player) {    if (img == nullptr) re
     BuildFix2Cave(fix2, base + RVA_FIX2_CAVE, base + RVA_FIX2_CALL, base + RVA_FIX2_CONT, base + RVA_FIX2_SKIP);
     track(InstallHook(img, RVA_FIX2_HOOK, FIX2_ORIG, 5, RVA_FIX2_CAVE, fix2, sizeof(fix2), "null-check 2"));
 
+    uint8_t pred[22];
+    BuildPredicateCave(pred);
+    track(InstallHook(img, RVA_PRED_HOOK, PRED_ORIG, 7, RVA_PRED_CAVE, pred, sizeof(pred), "render null-model guard"));
+
     if (ai) {
-        track(WriteNops(img, RVA_AI_GATE1, GATE1, 6, "ai health gate 1"));
-        track(WriteNops(img, RVA_AI_GATE2, GATE2, 6, "ai health gate 2"));
+        if (alive) {
+            track(WriteNops(img, RVA_AI_GATE1, GATE1, 6, "ai health gate 1"));
+            track(WriteNops(img, RVA_AI_GATE2, GATE2, 6, "ai health gate 2"));
+        } else {
+            Log("ai health gates kept (AliveAnyHit=0)");
+        }
         track(WriteNops(img, RVA_AI_DEAD, DEADJ, 6, "ai corpse gate"));
         uint8_t cave[35];
         BuildMaskCave(cave, base + RVA_AI_CAVE, base + RVA_AI_CONT, base + RVA_AI_SKIP);
         track(InstallHook(img, RVA_AI_MASK, MASK, 6, RVA_AI_CAVE, cave, sizeof(cave), "ai sever block"));
     }
     if (player) {
-        track(WriteNops(img, RVA_PL_GATE1, GATE1, 6, "player health gate 1"));
-        track(WriteNops(img, RVA_PL_GATE2, GATE2, 6, "player health gate 2"));
+        if (alive) {
+            track(WriteNops(img, RVA_PL_GATE1, GATE1, 6, "player health gate 1"));
+            track(WriteNops(img, RVA_PL_GATE2, GATE2, 6, "player health gate 2"));
+        } else {
+            Log("player health gates kept (AliveAnyHit=0)");
+        }
         track(WriteNops(img, RVA_PL_DEAD, DEADJ, 6, "player corpse gate"));
         uint8_t cave[35];
         BuildMaskCave(cave, base + RVA_PL_CAVE, base + RVA_PL_CONT, base + RVA_PL_SKIP);
@@ -322,6 +355,7 @@ DWORD WINAPI InitThread(LPVOID param) {
 
     int ai = GetPrivateProfileIntW(L"Options", L"AiAnyHit", 1, ini_path);
     int player = GetPrivateProfileIntW(L"Options", L"PlayerAnyHit", 0, ini_path);
+    int alive = GetPrivateProfileIntW(L"Options", L"AliveAnyHit", 1, ini_path);
 
     wchar_t key_w[64] = L"NoDismember";
     GetPrivateProfileStringW(L"Options", L"NoDismemberKey", L"NoDismember", key_w, 64, ini_path);
@@ -331,11 +365,11 @@ DWORD WINAPI InitThread(LPVOID param) {
     wchar_t host[MAX_PATH] = L"";
     GetModuleFileNameW(nullptr, host, MAX_PATH);
     Log("host: %ls", host);
-    Log("config: AiAnyHit=%d PlayerAnyHit=%d NoDismemberKey=\"%s\"", ai, player, key_a);
+    Log("config: AiAnyHit=%d PlayerAnyHit=%d AliveAnyHit=%d NoDismemberKey=\"%s\"", ai, player, alive, key_a);
 
     uint8_t* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
     RenameNoDismember(base, key_a);
-    int r = ApplyToImage(base, ai != 0, player != 0);
+    int r = ApplyToImage(base, ai != 0, player != 0, alive != 0);
     if (r == PATCH_APPLIED) {
         Log("patch applied successfully");
     } else if (r == PATCH_ALREADY) {
@@ -356,8 +390,10 @@ DWORD WINAPI InitThread(LPVOID param) {
 // Exported for the offline test harness; DllMain uses the same routine.
 extern "C" __declspec(dllexport) int __stdcall BHD_ApplyDismemberPatch(void* image_base,
                                                                       int ai_enabled,
-                                                                      int player_enabled) {
-    return ApplyToImage(reinterpret_cast<uint8_t*>(image_base), ai_enabled != 0, player_enabled != 0);
+                                                                      int player_enabled,
+                                                                      int alive_enabled) {
+    return ApplyToImage(reinterpret_cast<uint8_t*>(image_base), ai_enabled != 0, player_enabled != 0,
+                        alive_enabled != 0);
 }
 
 extern "C" __declspec(dllexport) int __stdcall BHD_ApplyNoDismemberRename(void* image_base,

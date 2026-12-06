@@ -2,20 +2,22 @@
 """Patch DFBHD.exe so organic characters lose a limb on every hit.
 
 Usage:
-    python patch_bhd_dismember_anyhit.py [DFBHD.exe] [--target ai|both] [--yes]
+    python patch_bhd_dismember_anyhit.py [DFBHD.exe] [--target ai|both] [--no-alive] [--yes]
 
 What it changes:
   1. The limb-severing block in the organic (AI) damage handler
      FUN_00402CA0 is gated by two health checks and by the corpse flag
-     (entity +0x20 bit 2).  Those checks are replaced with NOPs so any
-     damaging hit, alive or dead, runs the block and severs the hit
-     body part.
+     (entity +0x20 bit 2).  The health checks are removed when alive
+     dismemberment is enabled (default), and the corpse flag check is
+     always removed, so dead bodies keep losing limbs.
   2. The same change is optionally applied to the player handler
      FUN_00403080 (--target both).
   3. A small code cave guard skips the block when the hit part was
      already severed, preventing endless empty debris copies.
-  4. The two NULL-check fixes that are required when NoDismember is
-     removed from items.def are kept (injected when missing).
+  4. The NULL-check fixes that are required when NoDismember is
+     removed from items.def are kept (injected when missing), including
+     the render-list predicate FUN_00409B90 that dereferences a NULL
+     model pointer once many debris entities exist.
 
 The game directory is never modified; the patched file is written next
 to the input executable.
@@ -70,6 +72,23 @@ FIX2_CAVE_BYTES = bytes.fromhex(
     "E9 45 E6 E1 FF"
     "83 C4 04"
     "E9 7D E6 E1 FF"
+)
+
+# Render-list predicate FUN_00409B90 dereferences entity->model (+0x38)
+# without checking it for NULL. Heavy debris spawning can leave an entity
+# with a NULL model in the render list.
+PRED_HOOK = 0x409B9C
+PRED_CAVE = 0x5E4A80
+PRED_ORIG = bytes.fromhex("83 B8 3C 01 00 00 7E")
+PRED_CAVE_BYTES = bytes.fromhex(
+    "85 C0"
+    "74 0C"
+    "83 B8 3C 01 00 00 7E"
+    "75 03"
+    "33 C0"
+    "C3"
+    "B8 01 00 00 00"
+    "C3"
 )
 
 GATE_ORIG_1 = bytes.fromhex("0F 8F F2 00 00 00")
@@ -142,8 +161,12 @@ def build_cave(cave_va, cont, skip):
     return bytes(code)
 
 
-def install_gate_fix(img, label, gate1, gate2, dead_gate, mask_site, cont, skip, cave_va):
-    for va, expected in ((gate1, GATE_ORIG_1), (gate2, GATE_ORIG_2), (dead_gate, DEAD_ORIG)):
+def install_gate_fix(img, label, gate1, gate2, dead_gate, mask_site, cont, skip, cave_va, alive=True):
+    targets = []
+    if alive:
+        targets += [(gate1, GATE_ORIG_1), (gate2, GATE_ORIG_2)]
+    targets.append((dead_gate, DEAD_ORIG))
+    for va, expected in targets:
         cur = img.read(va, 6)
         if cur != expected:
             raise ValueError("%s: unexpected bytes at 0x%X: %s" % (label, va, cur.hex(" ")))
@@ -161,10 +184,10 @@ def install_gate_fix(img, label, gate1, gate2, dead_gate, mask_site, cont, skip,
     img.write(mask_site, hook)
 
 
-def install_crash_fix(img, hook_va, cave_va, orig, cave_bytes):
-    cur_hook = img.read(hook_va, 5)
+def install_crash_fix(img, hook_va, cave_va, orig, cave_bytes, hook_len=5):
+    cur_hook = img.read(hook_va, hook_len)
     cur_cave = img.read(cave_va, len(cave_bytes))
-    hook = b"\xE9" + rel32(cave_va, hook_va + 5)
+    hook = b"\xE9" + rel32(cave_va, hook_va + 5) + b"\x90" * (hook_len - 5)
     if cur_hook == hook and cur_cave == cave_bytes:
         return False
     if cur_hook != orig:
@@ -215,11 +238,13 @@ def main():
     parser = argparse.ArgumentParser(description="Enable per-hit dismemberment in DFBHD.exe")
     parser.add_argument("exe", nargs="?", help="path to DFBHD.exe")
     parser.add_argument("--target", choices=("ai", "both"), help="ai (default) or both")
+    parser.add_argument("--no-alive", action="store_true", help="only corpses lose limbs")
     parser.add_argument("--yes", action="store_true", help="skip the target prompt")
     args = parser.parse_args()
 
     src = find_exe(args.exe)
     target = args.target if args.target else ("ai" if args.yes else choose_target(None))
+    alive = not args.no_alive
 
     raw = open(src, "rb").read()
     print("输入: %s" % src)
@@ -231,12 +256,14 @@ def main():
         done.append("判空修复 1 (0x40DA6A)")
     if install_crash_fix(img, FIX2_HOOK, FIX2_CAVE, FIX2_ORIG, FIX2_CAVE_BYTES):
         done.append("判空修复 2 (0x402FC0)")
+    if install_crash_fix(img, PRED_HOOK, PRED_CAVE, PRED_ORIG, PRED_CAVE_BYTES, 7):
+        done.append("判空修复 3 (0x409B9C)")
 
-    install_gate_fix(img, "AI", AI_GATE_1, AI_GATE_2, AI_DEAD, AI_MASK, AI_CONT, AI_SKIP, CAVE_AI)
-    done.append("AI 命中即断肢（含尸体）(FUN_00402CA0)")
+    install_gate_fix(img, "AI", AI_GATE_1, AI_GATE_2, AI_DEAD, AI_MASK, AI_CONT, AI_SKIP, CAVE_AI, alive)
+    done.append("AI 命中即断肢（%s）(FUN_00402CA0)" % ("活体+尸体" if alive else "仅尸体"))
     if target == "both":
-        install_gate_fix(img, "PLAYER", PL_GATE_1, PL_GATE_2, PL_DEAD, PL_MASK, PL_CONT, PL_SKIP, CAVE_PL)
-        done.append("玩家命中即断肢（含尸体）(FUN_00403080)")
+        install_gate_fix(img, "PLAYER", PL_GATE_1, PL_GATE_2, PL_DEAD, PL_MASK, PL_CONT, PL_SKIP, CAVE_PL, alive)
+        done.append("玩家命中即断肢（%s）(FUN_00403080)" % ("活体+尸体" if alive else "仅尸体"))
 
     stem, ext = os.path.splitext(src)
     suffix = "_dismember_ai" if target == "ai" else "_dismember_both"

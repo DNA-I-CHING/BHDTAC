@@ -18,6 +18,7 @@
 3. NOPing those guards makes every valid hit sever the hit body part, including hits on corpses.
 4. `NoDismember` is stored as bit `0x800000` of the item definition at `+0x34` by the `items.def` parser. Renaming the parser keyword at runtime (`0x63AD74`) disables every `NoDismember` line without editing `items.def`.
 5. A given body part can only be severed once; the mask at `+0x104` enforces this. Other parts can still be severed afterwards.
+6. Heavy debris spawning exposes a NULL-model dereference in the render list (`0x00409B9C`); the patch now guards it.
 
 ---
 
@@ -165,6 +166,8 @@ Player handler `FUN_00403080` has the same layout:
 
 ### 6.1 Gate NOPs
 
+The health gates are only NOPed when `AliveAnyHit=1`; the corpse-flag gate is always NOPed.
+
 | Handler | Address | Original bytes | Replacement |
 |---|---|---|---|
 | AI | `0x00402F0D` | `0F 8F F2 00 00 00` | `90` × 6 |
@@ -203,6 +206,54 @@ Earlier analysis identified two NULL-dereference paths exposed when `NoDismember
 
 Both use code caves in the `.text` tail padding (`0x005E4932`, `0x005E4972`).
 
+### 6.4 Render-List NULL-Model Guard (`0x00409B9C`)
+
+An in-game crash dump showed:
+
+| Item | Value |
+|---|---|
+| EIP | `0x00409B9C` |
+| Instruction | `cmp dword ptr [eax+0x13C], 0x7E` |
+| Read address | `0x0000013C` (EAX = 0) |
+
+`FUN_00409B90` is a render-list predicate:
+
+```
+if ((*(byte *)(entity + 0x20) & 1) == 0 &&
+    *(int *)(entity->model + 0x13C) == 0x7E)
+    return 0;
+return 1;
+```
+
+Its caller `FUN_0040DBF0` walks the scene object list and sorts it by camera distance; any entity in that list with a NULL model pointer (`+0x38`) dereferences `+0x13C` here.
+
+Where the NULL model comes from: `FUN_0043C930` registers the debris copy first and only then checks the registered model pointer:
+
+```
+角色实体注册_按更新函数(copy);
+if (copy->model == NULL)
+    return NULL;          // entity already remains in the table, model is NULL
+```
+
+Per-hit dismemberment greatly increases the chance of hitting this path. The original game only creates one debris copy on the killing hit; spawning copies on every hit raises pressure on the entity table (type 3 holds at most 0x100 entries) and on model cloning.
+
+Fix: replace the 7-byte `cmp` at `0x00409B9C` with a jump into a code cave at `0x005E4A80`; when the model is NULL, return 1 ("not the special model") instead of dereferencing:
+
+```asm
+; cave @ 0x005E4A80
+test eax, eax
+jz   .not_special
+cmp  dword ptr [eax+0x13C], 0x7E
+jne  .not_special
+xor  eax, eax
+ret
+.not_special:
+mov  eax, 1
+ret
+```
+
+This comparison exists in only two places in the executable: `0x00409B9C` (this function) and `0x0040DA6A` (already handled by NULL-check fix 1), so no copy is left unguarded.
+
 ---
 
 ## 7. ASI Implementation
@@ -222,10 +273,13 @@ Both use code caves in the `.text` tail padding (`0x005E4932`, `0x005E4972`).
 
 ```ini
 [Options]
-AiAnyHit=1          ; AI soldiers sever on every hit (alive and dead)
-PlayerAnyHit=0      ; player also severs on every hit
+AiAnyHit=1          ; AI soldiers can lose limbs (alive and dead)
+PlayerAnyHit=0      ; the player can lose limbs as well
+AliveAnyHit=1       ; 1 = living characters lose limbs; 0 = corpses only
 NoDismemberKey=NoDismember
 ```
+
+With `AliveAnyHit=0`, the two health gates at `0x00402F03` / `0x00402F13` are kept and only the corpse-flag gate is removed: living characters keep their limbs, while corpses (and the killing hit) still sever.
 
 ### 7.2 Keyword Rename
 
@@ -264,8 +318,8 @@ A 32-bit test host maps the original exe into memory, calls the ASI export and c
 
 | Configuration | Output MD5 |
 |---|---|
-| AI | `5E97C43238A91488D1B902DE09DBA3A4` |
-| AI + player | `82E3F41C7611C08BC43F2A166D2F2ED7` |
+| AI | `9DB3D9A0905624DE720BAB63959413D9` |
+| AI + player | `15CAD2EC61D4AD7C04AC892E229A8799` |
 
 Both are byte-identical to the Python patch output.
 
@@ -277,6 +331,16 @@ After `BHD_ApplyNoDismemberRename(image, "NoDismX")`, the image at `0x0063AD74` 
 4E 6F 44 69 73 6D 58 00 00 00 00 00   "NoDismX" + five zero bytes
 ```
 
+### 8.4 Render Predicate NULL-Model Test
+
+Function-level simulation of `FUN_00409B90` with `entity->model = NULL`:
+
+| Case | Original | Patched | Result |
+|---|---|---|---|
+| NULL model | invalid read of `0x13C` | returns 1 | PASS |
+| `model +0x13C == 0x7E` | returns 0 | returns 0 | PASS |
+| `model +0x13C != 0x7E` | returns 1 | returns 1 | PASS |
+
 ---
 
 ## 9. Limitations and Risks
@@ -284,6 +348,7 @@ After `BHD_ApplyNoDismemberRename(image, "NoDismX")`, the image at `0x0063AD74` 
 - A body part can only be severed once; after all 13 zones are gone, no further debris is created.
 - Hiding a large zone (head/torso) can look extreme; this is how the original sever data behaves.
 - Each sever copies an entity; heavy sustained fire increases entity count and render cost.
+- The debris entity table is limited (type 3: 0x100 slots). When it is exhausted, `FUN_0043C930` returns NULL and a failed model registration can leave a NULL-model entity behind. The render predicate is now guarded, but the total amount of debris is still bounded by the engine table.
 - Requires the global gore/dismember switch `DAT_009f2190` to be enabled.
 - The ASI must load before the game reads `items.def`; normal ASI loaders satisfy this.
 - Defaults to AI only (`org0`/`org1`); set `PlayerAnyHit=1` to include the player.
