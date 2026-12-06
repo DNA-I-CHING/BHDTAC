@@ -57,6 +57,18 @@ constexpr uint32_t RVA_FIX2_SKIP = 0x3005;
 constexpr uint32_t RVA_PRED_HOOK = 0x9B9C;
 constexpr uint32_t RVA_PRED_CAVE = 0x1E4A80;
 
+// LOD selection FUN_0040B830 reads model fields (+0x158/+0x156) without
+// checking entity->model for NULL.
+constexpr uint32_t RVA_LOD_HOOK = 0xB874;
+constexpr uint32_t RVA_LOD_CAVE = 0x1E4AA0;
+constexpr uint32_t RVA_LOD_RESUME = 0xB887;
+
+// List search FUN_0040DB20 also compares model +0x13C without a NULL check.
+constexpr uint32_t RVA_SEL_HOOK = 0xDB50;
+constexpr uint32_t RVA_SEL_CAVE = 0x1E4AC0;
+constexpr uint32_t RVA_SEL_CMP = 0xDB56;
+constexpr uint32_t RVA_SEL_NEXT = 0xDB58;
+
 // "NoDismember" keyword in the items.def parser (0x63AD74).
 constexpr uint32_t RVA_NODIS_KEY = 0x23AD74;
 constexpr size_t NODIS_KEY_CAP = 12;  // "NoDismember" + NUL
@@ -71,6 +83,8 @@ const uint8_t MASK[6] = {0x8B, 0x86, 0x04, 0x01, 0x00, 0x00};
 const uint8_t FIX1_ORIG[5] = {0x83, 0xB8, 0x3C, 0x01, 0x00};
 const uint8_t FIX2_ORIG[5] = {0xE8, 0x6B, 0x99, 0x03, 0x00};
 const uint8_t PRED_ORIG[7] = {0x83, 0xB8, 0x3C, 0x01, 0x00, 0x00, 0x7E};
+const uint8_t LOD_ORIG[7] = {0x66, 0x8B, 0x88, 0x58, 0x01, 0x00, 0x00};
+const uint8_t SEL_ORIG[6] = {0x39, 0x98, 0x3C, 0x01, 0x00, 0x00};
 
 enum { PATCH_ERROR = -1, PATCH_ALREADY = 0, PATCH_APPLIED = 1 };
 
@@ -160,6 +174,38 @@ void BuildPredicateCave(uint8_t* p) {
         0xC3                                 // ret
     };
     std::memcpy(p, code, sizeof(code));
+}
+
+// NULL-safe LOD prefix for FUN_0040B830. Returns the default value (already
+// in ST0) when the model pointer is NULL. 30 bytes.
+void BuildLodCave(uint8_t* p, uint32_t cave, uint32_t resume) {
+    static const uint8_t head[] = {
+        0x85, 0xC0,                          // test eax,eax
+        0x74, 0x18,                          // jz .null
+        0x66, 0x8B, 0x88, 0x58, 0x01, 0x00, 0x00,  // mov cx,[eax+0x158]
+        0x66, 0x81, 0xF9, 0xFF, 0xFF,        // cmp cx,0xFFFF
+        0x66, 0x8B, 0x80, 0x56, 0x01, 0x00, 0x00,  // mov ax,[eax+0x156]
+    };
+    std::memcpy(p, head, sizeof(head));
+    p[23] = 0xE9;
+    PutRel32(p + 24, resume, cave + 28);
+    p[28] = 0x5D;                            // pop ebp
+    p[29] = 0xC3;                            // ret
+}
+
+// NULL-safe list search for FUN_0040DB20. A NULL model means "no match";
+// the loop continues with the next entry. 20 bytes.
+void BuildSelectorCave(uint8_t* p, uint32_t cave, uint32_t cmp_va, uint32_t next_va) {
+    static const uint8_t head[] = {
+        0x85, 0xC0,                    // test eax,eax
+        0x74, 0x0B,                    // jz .next
+        0x39, 0x98, 0x3C, 0x01, 0x00, 0x00,  // cmp [eax+0x13C],ebx
+    };
+    std::memcpy(p, head, sizeof(head));
+    p[10] = 0xE9;
+    PutRel32(p + 11, cmp_va, cave + 15);
+    p[15] = 0xE9;
+    PutRel32(p + 16, next_va, cave + 20);
 }
 
 int WriteNops(uint8_t* img, uint32_t rva, const uint8_t* expect, size_t len, const char* name) {
@@ -258,7 +304,7 @@ int ApplyToImage(uint8_t* img, bool ai, bool player, bool alive) {    if (img ==
 
     const uint32_t base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(img));
     const uint32_t lo_rva = RVA_AI_GATE1;
-    const uint32_t hi_rva = RVA_PRED_CAVE + 0x16;
+    const uint32_t hi_rva = RVA_SEL_CAVE + 0x14;
 
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -291,6 +337,14 @@ int ApplyToImage(uint8_t* img, bool ai, bool player, bool alive) {    if (img ==
     uint8_t pred[22];
     BuildPredicateCave(pred);
     track(InstallHook(img, RVA_PRED_HOOK, PRED_ORIG, 7, RVA_PRED_CAVE, pred, sizeof(pred), "render null-model guard"));
+
+    uint8_t lod[30];
+    BuildLodCave(lod, base + RVA_LOD_CAVE, base + RVA_LOD_RESUME);
+    track(InstallHook(img, RVA_LOD_HOOK, LOD_ORIG, 7, RVA_LOD_CAVE, lod, sizeof(lod), "lod null-model guard"));
+
+    uint8_t sel[20];
+    BuildSelectorCave(sel, base + RVA_SEL_CAVE, base + RVA_SEL_CMP, base + RVA_SEL_NEXT);
+    track(InstallHook(img, RVA_SEL_HOOK, SEL_ORIG, 6, RVA_SEL_CAVE, sel, sizeof(sel), "model list null-model guard"));
 
     if (ai) {
         if (alive) {

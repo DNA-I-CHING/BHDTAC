@@ -18,7 +18,7 @@
 3. NOPing those guards makes every valid hit sever the hit body part, including hits on corpses.
 4. `NoDismember` is stored as bit `0x800000` of the item definition at `+0x34` by the `items.def` parser. Renaming the parser keyword at runtime (`0x63AD74`) disables every `NoDismember` line without editing `items.def`.
 5. A given body part can only be severed once; the mask at `+0x104` enforces this. Other parts can still be severed afterwards.
-6. Heavy debris spawning exposes a NULL-model dereference in the render list (`0x00409B9C`); the patch now guards it.
+6. Heavy debris spawning exposes NULL-model dereferences at several points in the render/scene path; three crashes were observed in game (`0x00409B9C`, `0x0040B874`, `0x0040DB50`), and the patch now contains five NULL-check fixes in total.
 
 ---
 
@@ -197,14 +197,19 @@ jmp  0x00402FC0          ; continue to debris spawn
 jmp  0x00403005          ; skip the block
 ```
 
-### 6.3 NULL-Check Fixes (required after removing NoDismember)
+### 6.3 NULL-Check Fixes (five in total)
 
-Earlier analysis identified two NULL-dereference paths exposed when `NoDismember` is removed; both are kept:
+Removing `NoDismember` and spawning debris on every hit raises entity/model table pressure and leaves debris entities with a NULL model pointer. Three in-game crashes were observed; five NULL-dereference paths are now guarded:
 
-- `0x0040DA6A`: skip when the sibling-object scan returns `NULL`.
-- `0x00402FC0`: when `FUN_0043C930` returns `NULL` (entity table full), pop the argument and skip the following writes.
+| # | Address | Location | Protection | Code cave |
+|---|---|---|---|---|
+| 1 | `0x0040DA6A` | `FUN_0040D900` (inlined) | skip the model `+0x13C` compare when the related-object lookup returns NULL | `0x005E4932` |
+| 2 | `0x00402FC0` | AI sever block | skip the `+0x104` write when `FUN_0043C930` returns NULL (table full) | `0x005E4972` |
+| 3 | `0x00409B9C` | `FUN_00409B90` render predicate | NULL model dereferenced at `+0x13C` | `0x005E4A80` |
+| 4 | `0x0040B874` | `FUN_0040B830` LOD selection | NULL model dereferenced at `+0x158` / `+0x156` | `0x005E4AA0` |
+| 5 | `0x0040DB50` | `FUN_0040DB20` list search | NULL model compared at `+0x13C == 0x7E` | `0x005E4AC0` |
 
-Both use code caves in the `.text` tail padding (`0x005E4932`, `0x005E4972`).
+Fixes 1 and 2 came from the earlier static analysis; 3, 4 and 5 were exposed by three in-game `SYSDUMP` files. All five are installed unconditionally, independent of `AiAnyHit` / `PlayerAnyHit` / `AliveAnyHit`.
 
 ### 6.4 Render-List NULL-Model Guard (`0x00409B9C`)
 
@@ -252,7 +257,62 @@ mov  eax, 1
 ret
 ```
 
-This comparison exists in only two places in the executable: `0x00409B9C` (this function) and `0x0040DA6A` (already handled by NULL-check fix 1), so no copy is left unguarded.
+The immediate-compare form (`== 0x7E`) exists in only two places: `0x00409B9C` (this function) and `0x0040DA6A` (already handled by NULL-check fix 1). A register-compare variant at `0x0040DB50` is covered in 6.6.
+
+### 6.5 LOD Selection NULL-Model Guard (`0x0040B874`)
+
+Second in-game crash:
+
+| Item | Value |
+|---|---|
+| EIP | `0x0040B874` |
+| Instruction | `mov cx, word ptr [eax+0x158]` |
+| Read address | `0x00000158` (EAX = 0) |
+
+`FUN_0040B830` selects a LOD from distance/model type. It takes the first object from the scene list, follows `+4` to the entity and `+0x38` to the model, then reads model `+0x158` / `+0x156` directly. The entity pointer is checked; the model pointer is not. Its caller is `FUN_0040B140` (LOD selection), part of the same render path as 6.4.
+
+Fix: replace the 7-byte `mov cx,[eax+0x158]` at `0x0040B874` with a jump into the cave at `0x005E4AA0`:
+
+```asm
+; cave @ 0x005E4AA0
+test eax, eax
+jz   .null
+mov  cx, [eax+0x158]
+cmp  cx, 0xFFFF
+mov  ax, [eax+0x156]
+jmp  0x0040B887          ; resume at the original jz
+.null:
+pop  ebp                 ; ST0 already holds the function's default return value
+ret
+```
+
+A NULL model returns the default value; a valid model replays the overwritten instructions and resumes, with the flags from `cmp` still consumed by the following `jz`.
+
+### 6.6 List-Search NULL-Model Guard (`0x0040DB50`)
+
+Third in-game crash:
+
+| Item | Value |
+|---|---|
+| EIP | `0x0040DB50` |
+| Instruction | `cmp dword ptr [eax+0x13C], ebx` (EBX = 0x7E) |
+| Read address | `0x0000013C` (EAX = 0) |
+
+`FUN_0040DB20` walks the scene object list looking for a special object with `model+0x13C == 0x7E`, then clears a group of state fields. It checks the entity pointer and entity `+0x20` bit0, but not the model pointer.
+
+Fix: replace the 6-byte `cmp` at `0x0040DB50` with a jump into the cave at `0x005E4AC0`:
+
+```asm
+; cave @ 0x005E4AC0
+test eax, eax
+jz   .next
+cmp  dword ptr [eax+0x13C], ebx
+jmp  0x0040DB56          ; resume at the original jz
+.next:
+jmp  0x0040DB58          ; skip this entry and continue the loop
+```
+
+A NULL model counts as "not a match"; a valid model keeps the original comparison and branch behaviour.
 
 ---
 
@@ -318,8 +378,8 @@ A 32-bit test host maps the original exe into memory, calls the ASI export and c
 
 | Configuration | Output MD5 |
 |---|---|
-| AI | `9DB3D9A0905624DE720BAB63959413D9` |
-| AI + player | `15CAD2EC61D4AD7C04AC892E229A8799` |
+| AI | `A500E481191EEE3143D1070F4841C7E5` |
+| AI + player | `4CDE7A65AB43A0E0B0F288782B121516` |
 
 Both are byte-identical to the Python patch output.
 
@@ -341,6 +401,24 @@ Function-level simulation of `FUN_00409B90` with `entity->model = NULL`:
 | `model +0x13C == 0x7E` | returns 0 | returns 0 | PASS |
 | `model +0x13C != 0x7E` | returns 1 | returns 1 | PASS |
 
+### 8.5 LOD Selection NULL-Model Test
+
+Function-level simulation of `FUN_0040B830`:
+
+| Case | Original | Patched | Result |
+|---|---|---|---|
+| NULL model | invalid read of `0x158` | returns the default value | PASS |
+| `model +0x158 = 0xFFFF` | normal return | normal return | PASS |
+
+### 8.6 List-Search NULL-Model Test
+
+Function-level simulation of `FUN_0040DB20` (one NULL-model entry in the list, no `0x7E` object):
+
+| Case | Original | Patched | Result |
+|---|---|---|---|
+| NULL model | invalid read of `0x13C` | skips the entry and clears the state | PASS |
+| `model +0x13C == 0x7E` | matches the special object | matches the special object | PASS |
+
 ---
 
 ## 9. Limitations and Risks
@@ -348,7 +426,8 @@ Function-level simulation of `FUN_00409B90` with `entity->model = NULL`:
 - A body part can only be severed once; after all 13 zones are gone, no further debris is created.
 - Hiding a large zone (head/torso) can look extreme; this is how the original sever data behaves.
 - Each sever copies an entity; heavy sustained fire increases entity count and render cost.
-- The debris entity table is limited (type 3: 0x100 slots). When it is exhausted, `FUN_0043C930` returns NULL and a failed model registration can leave a NULL-model entity behind. The render predicate is now guarded, but the total amount of debris is still bounded by the engine table.
+- The debris entity table is limited (type 3: 0x100 slots). When it is exhausted, `FUN_0043C930` returns NULL and a failed model registration can leave a NULL-model entity behind. The patch now guards three consumers on the render/scene path (`0x409B9C`, `0x40B874`, `0x40DB50`), but the total amount of debris is still bounded by the engine table, and further unguarded readers cannot be ruled out.
+- The player sever path at `0x0040335D` (`mov [eax+0x104], ebx`) is not NULL-guarded yet; it can only trigger with `PlayerAnyHit=1` and a full entity table.
 - Requires the global gore/dismember switch `DAT_009f2190` to be enabled.
 - The ASI must load before the game reads `items.def`; normal ASI loaders satisfy this.
 - Defaults to AI only (`org0`/`org1`); set `PlayerAnyHit=1` to include the player.
@@ -364,4 +443,7 @@ Function-level simulation of `FUN_00409B90` with `entity->model = NULL`:
 | `BHD_Dismember.cpp` | Plugin source |
 | `build.bat` | MSVC x86 build script |
 | `patch_bhd_dismember_anyhit.py` | On-disk exe patch (static equivalent of the ASI) |
+| `使用说明.txt` | End-user installation/configuration guide |
 | `Dismember_AnyHit_Analysis_BHD_CN.md` / `_EN.md` | Bilingual report |
+
+The directory containing this report also ships the complete source: `BHD_Dismember.cpp`, `BHD_Dismember.ini`, `build.bat` and `patch_bhd_dismember_anyhit.py`.

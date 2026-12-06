@@ -16,8 +16,9 @@ What it changes:
      already severed, preventing endless empty debris copies.
   4. The NULL-check fixes that are required when NoDismember is
      removed from items.def are kept (injected when missing), including
-     the render-list predicate FUN_00409B90 that dereferences a NULL
-     model pointer once many debris entities exist.
+     the render-list predicate FUN_00409B90, the LOD selector
+     FUN_0040B830 and the list search FUN_0040DB20 that dereference a
+     NULL model pointer once many debris entities exist.
 
 The game directory is never modified; the patched file is written next
 to the input executable.
@@ -90,6 +91,38 @@ PRED_CAVE_BYTES = bytes.fromhex(
     "B8 01 00 00 00"
     "C3"
 )
+
+# LOD selection FUN_0040B830 reads model +0x158/+0x156 without a NULL check.
+LOD_HOOK = 0x40B874
+LOD_CAVE = 0x5E4AA0
+LOD_ORIG = bytes.fromhex("66 8B 88 58 01 00 00")
+
+# List search FUN_0040DB20 compares model +0x13C without a NULL check.
+SEL_HOOK = 0x40DB50
+SEL_CAVE = 0x5E4AC0
+SEL_ORIG = bytes.fromhex("39 98 3C 01 00 00")
+
+
+def build_sel_cave(cave_va):
+    code = bytearray.fromhex("85 C0 74 0B 39 98 3C 01 00 00")
+    code += b"\xE9" + rel32(0x40DB56, cave_va + 15)
+    code += b"\xE9" + rel32(0x40DB58, cave_va + 20)
+    assert len(code) == 0x14, len(code)
+    return bytes(code)
+
+
+def build_lod_cave(cave_va):
+    code = bytearray.fromhex(
+        "85 C0"
+        "74 18"
+        "66 8B 88 58 01 00 00"
+        "66 81 F9 FF FF"
+        "66 8B 80 56 01 00 00"
+    )
+    code += b"\xE9" + rel32(0x40B887, cave_va + 0x1C)
+    code += b"\x5D\xC3"
+    assert len(code) == 0x1E, len(code)
+    return bytes(code)
 
 GATE_ORIG_1 = bytes.fromhex("0F 8F F2 00 00 00")
 GATE_ORIG_2 = bytes.fromhex("0F 8F DF 00 00 00")
@@ -258,6 +291,10 @@ def main():
         done.append("判空修复 2 (0x402FC0)")
     if install_crash_fix(img, PRED_HOOK, PRED_CAVE, PRED_ORIG, PRED_CAVE_BYTES, 7):
         done.append("判空修复 3 (0x409B9C)")
+    if install_crash_fix(img, LOD_HOOK, LOD_CAVE, LOD_ORIG, build_lod_cave(LOD_CAVE), 7):
+        done.append("判空修复 4 (0x40B874)")
+    if install_crash_fix(img, SEL_HOOK, SEL_CAVE, SEL_ORIG, build_sel_cave(SEL_CAVE), 6):
+        done.append("判空修复 5 (0x40DB50)")
 
     install_gate_fix(img, "AI", AI_GATE_1, AI_GATE_2, AI_DEAD, AI_MASK, AI_CONT, AI_SKIP, CAVE_AI, alive)
     done.append("AI 命中即断肢（%s）(FUN_00402CA0)" % ("活体+尸体" if alive else "仅尸体"))
