@@ -482,6 +482,8 @@
     color:#fff;font-weight:600;
     font-family:Consolas,"SFMono-Regular",monospace;font-size:12px;
   }
+  .ammo-table tr.active .c-name{color:var(--amber)}
+  .ammo-table tr.active .c-name::before{content:"▶ ";font-size:9px;vertical-align:1px}
   footer{
     margin-top:18px;
     color:var(--dim);
@@ -658,7 +660,7 @@
     <div class="upload-head">
       <div>
         <div class="upload-title">上传 ammo.def 批量计算</div>
-        <div class="upload-sub">仅读取每个 ammo 块的 <code>velocity</code> 与 <code>weight_in_grains</code>，按当前命中部位（<span id="uploadZoneLabel">躯干 / 肩 ×1.25</span>）和 FMJ / AP / SP 计算伤害 · 文件只在本机浏览器内解析</div>
+        <div class="upload-sub">仅读取每个 ammo 块的 <code>velocity</code> 与 <code>weight_in_grains</code>，按当前命中部位（<span id="uploadZoneLabel">躯干 / 肩 ×1.25</span>）和 FMJ / AP / SP 计算伤害 · 点击任意一行可载入上方计算器查看完整伤害步骤 · 文件只在本机浏览器内解析</div>
       </div>
       <input id="ammoFile" class="file-input" type="file" accept=".def,.txt,text/plain" aria-label="上传 ammo.def 文件">
     </div>
@@ -782,6 +784,8 @@
 
   let selectedZone = 'torso';
   let uploadedAmmo = [];
+  let selectedUploadedId = null;
+  let selectedUploadedName = '';
 
   const $ = id => document.getElementById(id);
   const velocityEl = $('velocity');
@@ -835,7 +839,7 @@
       const ammoMatch = line.match(/^ammo\s+(.+)$/i);
       if (ammoMatch) {
         const name = ammoMatch[1].trim().split(/\s+/)[0].replace(/[;{].*$/, '').replace(/^["']|["']$/g, '');
-        cur = name ? { name, velocity: null, weight: null } : null;
+        cur = name ? { id: list.length, name, velocity: null, weight: null } : null;
         if (cur) list.push(cur);
         continue;
       }
@@ -933,6 +937,7 @@
     } else {
       rows.forEach(r => {
         const tr = document.createElement('tr');
+        if (r.id === selectedUploadedId) tr.className = 'active';
         tr.innerHTML =
           `<td class="c-name">${escapeHtml(r.name)}</td>` +
           `<td class="c-code">${fmt(r.v)}</td>` +
@@ -941,11 +946,23 @@
           `<td class="c-dmg">${fmt(r.fmj)}</td>` +
           `<td class="c-dmg">${fmt(r.ap)}</td>` +
           `<td class="c-dmg">${fmt(r.sp)}</td>`;
+        tr.addEventListener('click', () => {
+          selectedUploadedId = r.id;
+          selectedUploadedName = r.name;
+          velocityEl.value = r.v;
+          weightEl.value = r.w;
+          calc();
+          const resultCard = document.querySelector('.result-card');
+          if (resultCard && resultCard.scrollIntoView) {
+            resultCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        });
         ammoTableBodyEl.appendChild(tr);
       });
     }
     uploadCountEl.textContent =
-      `显示 ${rows.length} / ${uploadedAmmo.length} 条 · ${zone.name} ×${zone.multLabel}`;
+      `显示 ${rows.length} / ${uploadedAmmo.length} 条 · ${zone.name} ×${zone.multLabel}` +
+      (selectedUploadedName ? ` · 已选 ${selectedUploadedName}` : '');
   }
 
   function calc(){
@@ -995,6 +1012,7 @@
     }
 
     $('caption').textContent =
+      (selectedUploadedName ? `${selectedUploadedName} · ` : '') +
       `枪口初速 · ${zone.name}（命中区 ${zone.codes}）· 部位倍率 ×${zone.multLabel} · 对比 FMJ / AP / SP` +
       (cappedBySpeed ? ' · 已触发速度上限' : '');
 
@@ -1041,15 +1059,22 @@
     renderAmmoTable();
   }
 
-  [velocityEl, weightEl, minEl, maxEl].forEach(el => {
-    el.addEventListener('input', calc);
+  [velocityEl, weightEl].forEach(el => {
+    el.addEventListener('input', () => {
+      selectedUploadedId = null;
+      selectedUploadedName = '';
+      calc();
+    });
   });
+  [minEl, maxEl].forEach(el => el.addEventListener('input', calc));
 
   ammoFileEl.addEventListener('change', async () => {
     const file = ammoFileEl.files && ammoFileEl.files[0];
     uploadStatusEl.classList.remove('error');
     if (!file) {
       uploadedAmmo = [];
+      selectedUploadedId = null;
+      selectedUploadedName = '';
       uploadResultEl.hidden = true;
       uploadStatusEl.textContent = '尚未上传文件。可选择 1AMMO.def、1AMMO_DEF 等弹药定义文件。';
       return;
@@ -1062,6 +1087,8 @@
         a.velocity >= 0 && a.weight >= 0
       );
       uploadedAmmo = valid;
+      selectedUploadedId = null;
+      selectedUploadedName = '';
       if (!valid.length) {
         uploadResultEl.hidden = true;
         uploadStatusEl.classList.add('error');
